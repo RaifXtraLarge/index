@@ -11,6 +11,8 @@ import { ObservatoryStage, type RevealStage } from './components/ObservatoryStag
 import { StarfieldCanvas } from './components/StarfieldCanvas';
 import { TopNav, type ObservatoryTab } from './components/TopNav';
 import type { ChatMessage, ThirdAxisTheory } from './types/axis';
+import { fetchJsonSafe } from './utils/safeFetchJson';
+import { spaceAudio } from './utils/spaceAudio';
 
 const STORAGE_KEY = 'third-axis-observatory-archive-v1';
 
@@ -82,6 +84,8 @@ export default function App() {
     setPendingDyad({ optionA, optionB });
     setRevealStage('binary_only');
     setIsDiscovering(true);
+    spaceAudio.unlock();
+    spaceAudio.playBinaryEngage();
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
@@ -94,16 +98,33 @@ export default function App() {
     setMessages((prev) => [...prev, userMsg]);
 
     const binaryStart = Date.now();
+    const excludeNames = Array.from(
+      new Set(
+        savedTheories
+          .filter(
+            (t) =>
+              !(
+                (t.optionA.toLowerCase() === optionA.toLowerCase() &&
+                  t.optionB.toLowerCase() === optionB.toLowerCase()) ||
+                (t.optionA.toLowerCase() === optionB.toLowerCase() &&
+                  t.optionB.toLowerCase() === optionA.toLowerCase())
+              )
+          )
+          .map((t) => t.thirdOption)
+      )
+    );
 
     try {
-      const res = await fetch('/api/judo/discover', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ optionA, optionB }),
-      });
+      const { ok, data } = await fetchJsonSafe<{ theory?: ThirdAxisTheory; error?: string }>(
+        '/api/judo/discover',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ optionA, optionB, excludeNames }),
+        }
+      );
 
-      const data = await res.json();
-      if (!res.ok) {
+      if (!ok || !data.theory) {
         throw new Error(data.error || 'Judo could not resolve this binary pair.');
       }
 
@@ -184,17 +205,19 @@ export default function App() {
           text: m.content,
         }));
 
-      const res = await fetch('/api/judo/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          theory: activeTheory,
-          history,
-          message: question,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await fetchJsonSafe<{ reply?: string; error?: string }>(
+        '/api/judo/chat',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            theory: activeTheory,
+            history,
+            message: question,
+          }),
+        }
+      );
+      if (!ok || !data.reply) {
         throw new Error(data.error || 'Judo could not reply.');
       }
 
@@ -247,7 +270,13 @@ export default function App() {
       <StarfieldCanvas />
 
       {!entered ? (
-        <CelestialThreshold onEnter={() => setEntered(true)} />
+        <CelestialThreshold
+          onEnter={() => {
+            spaceAudio.unlock();
+            spaceAudio.playThresholdEnter();
+            setEntered(true);
+          }}
+        />
       ) : (
         <div className="relative z-10 flex min-h-screen flex-col">
           <TopNav

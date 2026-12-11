@@ -4,6 +4,13 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { validateDyadPair } from './src/utils/dyadValidation.js';
+import {
+  buildPairPhoneticHint,
+  getCanonPairTarget,
+  isForbiddenThirdOption,
+  normalizeExcludeNames,
+} from './src/utils/discoveryGuard.js';
+import { inferVideoArchetype, VIDEO_ARCHETYPE_META } from './src/utils/videoArchetypes.js';
 import type { ThirdAxisTheory } from './src/types/axis.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -75,14 +82,37 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
 
 function isTransientError(err: unknown): boolean {
   const s = err instanceof Error ? err.message : String(err);
-  return s.includes('503') || s.includes('UNAVAILABLE') || s.includes('ETIMEDOUT') || s.includes('fetch failed');
+  return (
+    s.includes('503') ||
+    s.includes('UNAVAILABLE') ||
+    s.includes('429') ||
+    s.includes('RESOURCE_EXHAUSTED') ||
+    s.includes('ETIMEDOUT') ||
+    s.includes('TIMEOUT') ||
+    s.includes('fetch failed')
+  );
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('TIMEOUT')), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 async function runWithRetry<T>(fn: (model: string) => Promise<T>): Promise<T> {
-  const attempts: Array<{ model: string; delayMs: number }> = [
-    { model: 'gemini-4-hydrogen', delayMs: 0 },
-    { model: 'gemini-4-hydrogen', delayMs: 900 },
-    { model: 'gemini-3.5-flash-lite', delayMs: 500 },
+  const attempts: Array<{ model: string; delayMs: number; timeoutMs: number }> = [
+    { model: 'gemini-4-hydrogen', delayMs: 0, timeoutMs: 7000 },
+    { model: 'gemini-3.5-flash-lite', delayMs: 900, timeoutMs: 13500 },
   ];
 
   let lastErr: unknown;
@@ -91,7 +121,7 @@ async function runWithRetry<T>(fn: (model: string) => Promise<T>): Promise<T> {
       await new Promise((r) => setTimeout(r, step.delayMs));
     }
     try {
-      return await fn(step.model);
+      return await withTimeout(fn(step.model), step.timeoutMs);
     } catch (err) {
       lastErr = err;
       if (!isTransientError(err)) {
@@ -116,14 +146,22 @@ Canon alignment (use these exact third options when those classic pairs appear):
 - Negative & Positive -> "Pleccative" (symbol "|", scale ["|1","|2","|3","|4"])
 - Buy & Sell -> "HODL" (symbol "⌖", scale ["⌖1","⌖2","⌖3","⌖4"])
 
-For any other pair (including Left/Right, Up/Down, Death/Alive, or any custom dyad):
-- Coin a memorable, phonetically sharp, single-word neologism (1 word, capitalized, 4–10 letters, e.g., "Sward", "Krenic", "Vorl", "Plenth", "Zorath", "Nectra") as the Third Option.
-- Invent 3 concise, deadpan physics laws with crisp equations showing conservation laws, orthogonal vector displacement, or quantum phase behavior.
+For any other pair (including Left/Right, Up/Down, Death/Alive, or any two physical objects/concepts):
+- Invent a BRAND-NEW, completely unique, domain-specific single-word neologism (1 word, capitalized, 4–10 letters) specifically crafted from the phonetic texture, physical mechanics, or conceptual essence of those exact two inputs.
+- NEVER reuse generic placeholder words across different pairs, and NEVER output "Plenth" or any word from the forbidden list.
+- Tailor ALL 3 physics laws, equations, dimensional tagline, non-middle-ground proof, axis symbol, unit scale, and all 3 documentary narration lines directly to the specific nature of the two submitted options (for instance, furniture physics for Chair/Table behaves completely differently from stellar mechanics for Sun/Moon or biological mortality for Death/Alive).
 - Explicitly explain in one sharp sentence why it is NOT a middle ground between Option A and Option B.
 - Provide a 3-scene 12-second documentary storyboard:
   1. phase "binary" (startSec: 0, endSec: 3): introduces ONLY Option A and Option B trapped on a flat 1D line.
   2. phase "rupture" (startSec: 3, endSec: 7): reveals the dimensional fracture at the origin as the third axis tears outward into deep space.
   3. phase "third_axis" (startSec: 7, endSec: 12): demonstrates the named Third Option and its cosmic physics in full motion.
+- Choose the most fitting "visualArchetype" explaining the domain of the two inputs/objects:
+  - "thermal_wave": temperature, light, energy, speed, radiation, intensity pairs (e.g. Hot/Cold, Fire/Ice, Bright/Dark).
+  - "spatial_compass": directions, orientation, position pairs (e.g. Left/Right, Up/Down, North/South, In/Out).
+  - "biological_orbit": life, mortality, biology, consciousness pairs (e.g. Death/Alive, Awake/Asleep, Seed/Bloom).
+  - "signal_prism": decisions, communication, boolean choices, logic gates (e.g. Accept/Decline, Yes/No, True/False).
+  - "vector_shear": markets, quantities, growth/decay, forces (e.g. Increase/Decrease, Buy/Sell, Push/Pull).
+  - "cosmic_lattice": physical objects, materials, philosophical concepts, or anything else (e.g. Chair/Table, Apple/Orange, Order/Chaos).
 
 Keep narration lines crisp and broadcast-ready (max 18 words per scene) so they read cleanly on screen like a serious space documentary.`;
 
@@ -145,102 +183,133 @@ app.post('/api/judo/discover', async (req, res) => {
     }
 
     const { optionA, optionB } = validation;
+    const excludeNames = normalizeExcludeNames(req.body?.excludeNames);
+    const canonTarget = getCanonPairTarget(optionA, optionB);
     const ai = getGeminiClient();
 
-    const response = await runWithRetry((model) =>
+    const discoverySchema = {
+      type: Type.OBJECT,
+      properties: {
+        thirdOption: {
+          type: Type.STRING,
+          description: 'Unique single-word name of the orthogonal third option.',
+        },
+        axisSymbol: {
+          type: Type.STRING,
+          description: 'Single glyph symbol representing the third axis, e.g. |, ⊥, ◈, ⌖, ↯, ⟁, ⊕, ⧗.',
+        },
+        unitScale: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Exactly 4 progressive tick labels along the third axis.',
+        },
+        dimensionalTagline: {
+          type: Type.STRING,
+          description: 'One concise, deadpan sentence defining the third option specifically for these two inputs.',
+        },
+        notMiddleGroundReason: {
+          type: Type.STRING,
+          description: 'One crisp sentence proving why this is orthogonal and not a middle ground.',
+        },
+        thirdAngleDeg: {
+          type: Type.NUMBER,
+          description: 'Orthogonal emergence angle in degrees between 225 and 315 (default 270).',
+        },
+        accentHex: {
+          type: Type.STRING,
+          description: 'Hex accent color for the third axis (#E5B869, #38BDF8, #A78BFA, or #34D399).',
+        },
+        visualArchetype: {
+          type: Type.STRING,
+          description:
+            'One of: thermal_wave, spatial_compass, biological_orbit, signal_prism, vector_shear, cosmic_lattice.',
+        },
+        physicsLaws: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              law: { type: Type.STRING },
+              equation: { type: Type.STRING },
+            },
+            required: ['title', 'law', 'equation'],
+          },
+          description: 'Exactly 3 cosmic physics laws tailored specifically to Option A and Option B.',
+        },
+        videoStoryboard: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            durationSec: { type: Type.NUMBER },
+            scenes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  phase: { type: Type.STRING },
+                  startSec: { type: Type.NUMBER },
+                  endSec: { type: Type.NUMBER },
+                  headline: { type: Type.STRING },
+                  narration: { type: Type.STRING },
+                  telemetry: { type: Type.STRING },
+                },
+                required: ['phase', 'startSec', 'endSec', 'headline', 'narration', 'telemetry'],
+              },
+            },
+          },
+          required: ['title', 'durationSec', 'scenes'],
+        },
+      },
+      required: [
+        'thirdOption',
+        'axisSymbol',
+        'unitScale',
+        'dimensionalTagline',
+        'notMiddleGroundReason',
+        'thirdAngleDeg',
+        'accentHex',
+        'visualArchetype',
+        'physicsLaws',
+        'videoStoryboard',
+      ],
+    };
+
+    const buildPrompt = (extraReject?: string, salt = 0) => {
+      const domainGuide = canonTarget
+        ? `Canon meme pair matched: use Third Option "${canonTarget.thirdOption}", symbol "${canonTarget.axisSymbol}", and scale ${JSON.stringify(canonTarget.unitScale)}.`
+        : `${buildPairPhoneticHint(optionA, optionB, salt)} Craft unique physics laws, equations, and narration deeply specific to "${optionA}" and "${optionB}".`;
+      const rejectNote = extraReject
+        ? `\nCRITICAL: "${extraReject}" was rejected as overused. You MUST coin a completely different, original word.`
+        : '';
+      return `Binary pair submitted to the observatory:
+Option A: "${optionA}"
+Option B: "${optionB}"
+
+${domainGuide}
+Strictly FORBIDDEN thirdOption names (do NOT output any of these): ${excludeNames.join(', ')}.${rejectNote}
+
+Reveal the orthogonal Third Option, its deadpan celestial physics tailored to "${optionA}" and "${optionB}", and its 3-scene documentary video script.`;
+    };
+
+    const requestDiscovery = (model: string, promptText: string, temp: number) =>
       ai.models.generateContent({
         model,
-        contents: `Binary pair submitted to the observatory:\nOption A: "${optionA}"\nOption B: "${optionB}"\n\nReveal the orthogonal Third Option, its deadpan celestial physics, and its 3-scene documentary video script.`,
+        contents: promptText,
         config: {
           systemInstruction: DISCOVERY_SYSTEM_INSTRUCTION,
+          temperature: temp,
           thinkingConfig:
             model === 'gemini-3.5-flash-lite'
               ? { thinkingLevel: ThinkingLevel.MINIMAL }
               : { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            thirdOption: {
-              type: Type.STRING,
-              description: 'Single-word name of the orthogonal third option.',
-            },
-            axisSymbol: {
-              type: Type.STRING,
-              description: 'Single glyph symbol representing the third axis, e.g. |, ⊥, ◈, ⌖, ↯.',
-            },
-            unitScale: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Exactly 4 progressive tick labels along the third axis, e.g. ["|1","|2","|3","|4"].',
-            },
-            dimensionalTagline: {
-              type: Type.STRING,
-              description: 'One concise, deadpan sentence defining the third option.',
-            },
-            notMiddleGroundReason: {
-              type: Type.STRING,
-              description: 'One crisp sentence proving why this is orthogonal and not a middle ground.',
-            },
-            thirdAngleDeg: {
-              type: Type.NUMBER,
-              description: 'Orthogonal emergence angle in degrees between 225 and 315 (default 270).',
-            },
-            accentHex: {
-              type: Type.STRING,
-              description: 'Hex accent color for the third axis (#E5B869, #38BDF8, or #A78BFA).',
-            },
-            physicsLaws: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  law: { type: Type.STRING },
-                  equation: { type: Type.STRING },
-                },
-                required: ['title', 'law', 'equation'],
-              },
-              description: 'Exactly 3 cosmic physics laws governing the third option.',
-            },
-            videoStoryboard: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                durationSec: { type: Type.NUMBER },
-                scenes: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      phase: { type: Type.STRING },
-                      startSec: { type: Type.NUMBER },
-                      endSec: { type: Type.NUMBER },
-                      headline: { type: Type.STRING },
-                      narration: { type: Type.STRING },
-                      telemetry: { type: Type.STRING },
-                    },
-                    required: ['phase', 'startSec', 'endSec', 'headline', 'narration', 'telemetry'],
-                  },
-                },
-              },
-              required: ['title', 'durationSec', 'scenes'],
-            },
-          },
-          required: [
-            'thirdOption',
-            'axisSymbol',
-            'unitScale',
-            'dimensionalTagline',
-            'notMiddleGroundReason',
-            'thirdAngleDeg',
-            'accentHex',
-            'physicsLaws',
-            'videoStoryboard',
-          ],
-          },
+          responseSchema: discoverySchema,
         },
-      })
+      });
+
+    const response = await runWithRetry((model) =>
+      requestDiscovery(model, buildPrompt(), canonTarget ? 0.35 : 0.95)
     );
 
     const rawText = (response.text ?? '').trim();
@@ -248,7 +317,27 @@ app.post('/api/judo/discover', async (req, res) => {
       throw new Error('Judo returned an empty transmission.');
     }
 
-    const parsed = JSON.parse(rawText);
+    let parsed = JSON.parse(rawText);
+    const candidateName = String(parsed.thirdOption || '').trim().split(/\s+/)[0];
+    if (!canonTarget && isForbiddenThirdOption(candidateName, optionA, optionB, excludeNames)) {
+      const retryResp = await withTimeout(
+        requestDiscovery(
+          'gemini-3.5-flash-lite',
+          buildPrompt(candidateName, Date.now() % 19),
+          1.05
+        ),
+        12000
+      );
+      const retryText = (retryResp.text ?? '').trim();
+      if (retryText) {
+        const retryParsed = JSON.parse(retryText);
+        const retryName = String(retryParsed.thirdOption || '').trim().split(/\s+/)[0];
+        if (!isForbiddenThirdOption(retryName, optionA, optionB, excludeNames)) {
+          parsed = retryParsed;
+        }
+      }
+    }
+
     const allowedColors = ['#E5B869', '#38BDF8', '#A78BFA', '#34D399'];
     const accentHex = allowedColors.includes(parsed.accentHex) ? parsed.accentHex : '#E5B869';
     const rawScenes = Array.isArray(parsed.videoStoryboard?.scenes)
@@ -308,6 +397,7 @@ app.post('/api/judo/discover', async (req, res) => {
           ? parsed.thirdAngleDeg
           : 270,
       accentHex,
+      visualArchetype: inferVideoArchetype(optionA, optionB, parsed.visualArchetype),
       videoStoryboard: {
         title: String(
           parsed.videoStoryboard?.title || `Field Briefing: ${parsed.thirdOption}`
@@ -390,7 +480,9 @@ app.post('/api/judo/video', async (req, res) => {
     }
 
     const ai = getGeminiClient();
-    const prompt = `Sleek dark-space scientific observatory documentary animation. First, two glowing opposing vector nodes "${theory.optionA}" and "${theory.optionB}" appear on a crisp horizontal coordinate line in deep obsidian space. Then a bright golden orthogonal third axis fractures downward from the center, revealing "${theory.thirdOption}" with clean geometric tick marks and subtle orbital rings. Precision scientific telemetry aesthetic, high contrast, cinematic 16:9.`;
+    const archetype = inferVideoArchetype(theory.optionA, theory.optionB, theory.visualArchetype);
+    const cue = VIDEO_ARCHETYPE_META[archetype].veoVisualCue;
+    const prompt = `Sleek dark-space scientific observatory documentary animation. First, two glowing opposing nodes "${theory.optionA}" and "${theory.optionB}" appear in deep obsidian space. Then the scene transforms into ${cue}, revealing the orthogonal third option "${theory.thirdOption}" with crisp geometric telemetry and orbital rings. High contrast, cinematic 16:9.`;
 
     const interaction = await ai.interactions.create(
       {
@@ -430,6 +522,10 @@ app.post('/api/judo/video', async (req, res) => {
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
   }
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Observatory API endpoint not found.' });
 });
 
 async function startServer() {

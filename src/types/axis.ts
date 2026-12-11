@@ -1,5 +1,13 @@
 export type VideoPhase = 'binary' | 'rupture' | 'third_axis';
 
+export type VideoVisualArchetype =
+  | 'thermal_wave'
+  | 'spatial_compass'
+  | 'biological_orbit'
+  | 'signal_prism'
+  | 'vector_shear'
+  | 'cosmic_lattice';
+
 export interface PhysicsLaw {
   title: string;
   law: string;
@@ -33,6 +41,7 @@ export interface ThirdAxisTheory {
   physicsLaws: PhysicsLaw[];
   thirdAngleDeg: number;
   accentHex: string;
+  visualArchetype?: VideoVisualArchetype;
   videoStoryboard: VideoStoryboard;
   createdAt: number;
 }

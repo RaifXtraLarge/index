@@ -10,6 +10,10 @@ import {
 } from 'lucide-react';
 import type { ThirdAxisTheory } from '../types/axis';
 import { getTelemetryLabelForPhase } from '../utils/dyadValidation';
+import { fetchJsonSafe } from '../utils/safeFetchJson';
+import { spaceAudio } from '../utils/spaceAudio';
+import { inferVideoArchetype, VIDEO_ARCHETYPE_META } from '../utils/videoArchetypes';
+import { renderDocumentaryFrame } from '../utils/videoRenderers';
 
 export type RevealStage = 'idle' | 'binary_only' | 'video_intro';
 
@@ -18,32 +22,6 @@ interface ObservatoryStageProps {
   activeTheory: ThirdAxisTheory | null;
   revealStage: RevealStage;
   isDiscovering: boolean;
-}
-
-function easeOutCubic(t: number): number {
-  const c = Math.max(0, Math.min(1, t));
-  return 1 - Math.pow(1 - c, 3);
-}
-
-function wrapLines(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number
-): string[] {
-  const words = text.split(/\s+/);
-  const lines: string[] = [];
-  let current = '';
-  for (const word of words) {
-    const test = current ? `${current} ${word}` : word;
-    if (ctx.measureText(test).width > maxWidth && current) {
-      lines.push(current);
-      current = word;
-    } else {
-      current = test;
-    }
-  }
-  if (current) lines.push(current);
-  return lines;
 }
 
 export function ObservatoryStage({
@@ -56,7 +34,7 @@ export function ObservatoryStage({
   const [isPlaying, setIsPlaying] = useState(true);
   const [elapsedSec, setElapsedSec] = useState(0);
   const elapsedRef = useRef(0);
-  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
@@ -65,7 +43,6 @@ export function ObservatoryStage({
   const [isGeneratingAiVideo, setIsGeneratingAiVideo] = useState(false);
   const [aiVideoError, setAiVideoError] = useState<string | null>(null);
 
-  const audioCtxRef = useRef<AudioContext | null>(null);
   const triggeredChimeRef = useRef<{ rupture: boolean; lock: boolean }>({
     rupture: false,
     lock: false,
@@ -86,39 +63,16 @@ export function ObservatoryStage({
     }
   }, [activeTheory?.id, revealStage]);
 
-  const playCosmicTone = useCallback(
-    (freq: number, duration = 0.6) => {
-      if (!soundEnabled) return;
-      try {
-        const Ctx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext })
-            .webkitAudioContext;
-        if (!Ctx) return;
-        if (!audioCtxRef.current) {
-          audioCtxRef.current = new Ctx();
-        }
-        const ctx = audioCtxRef.current;
-        if (ctx.state === 'suspended') {
-          void ctx.resume();
-        }
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, ctx.currentTime);
-        gain.gain.setValueAtTime(0.001, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.08, ctx.currentTime + 0.08);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + duration);
-      } catch {
-        // Audio optional
-      }
-    },
-    [soundEnabled]
-  );
+  // Sync celestial vacuum ambience bed with playback & sound toggle
+  useEffect(() => {
+    spaceAudio.setMuted(!soundEnabled);
+    const shouldHum =
+      revealStage === 'video_intro' && Boolean(activeTheory) && isPlaying && !aiVideoUrl;
+    spaceAudio.syncAmbience(shouldHum);
+    return () => {
+      spaceAudio.stopAmbience();
+    };
+  }, [soundEnabled, revealStage, activeTheory, isPlaying, aiVideoUrl]);
 
   // Advance documentary playback timer without 60Hz React re-renders
   useEffect(() => {
@@ -138,11 +92,11 @@ export function ObservatoryStage({
       let next = elapsedRef.current + dt;
       if (next >= 3 && !triggeredChimeRef.current.rupture) {
         triggeredChimeRef.current.rupture = true;
-        playCosmicTone(220, 0.7);
+        if (soundEnabled) spaceAudio.playRuptureSweep();
       }
       if (next >= 7 && !triggeredChimeRef.current.lock) {
         triggeredChimeRef.current.lock = true;
-        playCosmicTone(329.63, 0.9);
+        if (soundEnabled) spaceAudio.playThirdAxisLock();
       }
       if (next >= durationSec) {
         next = 0;
@@ -171,214 +125,12 @@ export function ObservatoryStage({
 
     raf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf);
-  }, [revealStage, activeTheory, isPlaying, durationSec, aiVideoUrl, playCosmicTone]);
+  }, [revealStage, activeTheory, isPlaying, durationSec, aiVideoUrl, soundEnabled]);
 
-  // Draw 16:9 HD Documentary Frame onto Canvas
+  // Draw 16:9 HD Documentary Frame onto Canvas using the tailored domain visual engine
   const drawFrame = useCallback(
     (ctx: CanvasRenderingContext2D, tSec: number, theory: ThirdAxisTheory) => {
-      const W = 1280;
-      const H = 720;
-      const cx = W / 2;
-      const cy = H * 0.44;
-      const axisSpan = 340;
-
-      // Deep space background
-      ctx.fillStyle = '#050811';
-      ctx.fillRect(0, 0, W, H);
-
-      const nebula = ctx.createRadialGradient(cx, cy, 20, cx, cy, 520);
-      nebula.addColorStop(0, 'rgba(30, 48, 92, 0.38)');
-      nebula.addColorStop(0.6, 'rgba(10, 16, 32, 0.2)');
-      nebula.addColorStop(1, 'rgba(5, 8, 17, 0)');
-      ctx.fillStyle = nebula;
-      ctx.fillRect(0, 0, W, H);
-
-      // Subtle star grid
-      for (let i = 0; i < 65; i++) {
-        const sx = ((Math.sin(i * 19.31) * 43758.5) % 1 + 1) % 1;
-        const sy = ((Math.sin(i * 73.17) * 29183.1) % 1 + 1) % 1;
-        const twinkle = 0.25 + 0.35 * Math.sin(tSec * 1.4 + i);
-        ctx.fillStyle = `rgba(226, 232, 240, ${twinkle.toFixed(2)})`;
-        ctx.beginPath();
-        ctx.arc(sx * W, sy * H, (i % 3 === 0 ? 1.5 : 0.9), 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Concentric celestial coordinate rings
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
-      ctx.lineWidth = 1;
-      [110, 210, 310].forEach((r) => {
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.stroke();
-      });
-
-      const phase = getTelemetryLabelForPhase(tSec, durationSec);
-      const act1Progress = easeOutCubic(tSec / 1.4);
-      const ruptureProgress = easeOutCubic((tSec - 3) / 2.2);
-      const thirdLockProgress = easeOutCubic((tSec - 7) / 1.8);
-
-      // Horizontal Binary Axis (Option A <-> Option B)
-      const leftX = cx - axisSpan * act1Progress;
-      const rightX = cx + axisSpan * act1Progress;
-
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(leftX, cy);
-      ctx.lineTo(rightX, cy);
-      ctx.stroke();
-
-      // Binary tick marks
-      for (let k = 1; k <= 3; k++) {
-        const offset = (axisSpan * 0.72 * k) / 3;
-        if (act1Progress > k / 4) {
-          ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-          ctx.beginPath();
-          ctx.moveTo(cx - offset, cy - 6);
-          ctx.lineTo(cx - offset, cy + 6);
-          ctx.moveTo(cx + offset, cy - 6);
-          ctx.lineTo(cx + offset, cy + 6);
-          ctx.stroke();
-        }
-      }
-
-      // Option A Node (Left)
-      ctx.fillStyle = '#38BDF8';
-      ctx.beginPath();
-      ctx.arc(leftX, cy, 8, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.font = '600 28px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#E0F2FE';
-      ctx.fillText(theory.optionA, leftX, cy - 26);
-
-      // Option B Node (Right)
-      ctx.fillStyle = '#F87171';
-      ctx.beginPath();
-      ctx.arc(rightX, cy, 8, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#FEE2E2';
-      ctx.fillText(theory.optionB, rightX, cy - 26);
-
-      // Origin singularity
-      ctx.fillStyle = '#E2E8F0';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Act II & III: Orthogonal Third Axis Vector
-      if (tSec >= 3) {
-        const angleRad = ((theory.thirdAngleDeg || 270) * Math.PI) / 180;
-        // Convert angle where 270deg points downward in screen coordinates (since +y is down, sin(90)=1)
-        const screenAngle = angleRad === (270 * Math.PI) / 180 ? Math.PI / 2 : Math.PI / 2;
-        const vecLen = 220 * ruptureProgress;
-        const tx = cx + Math.cos(screenAngle) * vecLen;
-        const ty = cy + Math.sin(screenAngle) * vecLen;
-
-        // Fracture shockwave ring during Act II
-        if (tSec < 7) {
-          const ringR = ((tSec - 3) / 4) * 190;
-          const ringAlpha = Math.max(0, 0.55 - ((tSec - 3) / 4) * 0.55);
-          ctx.strokeStyle = theory.accentHex || '#E5B869';
-          ctx.globalAlpha = ringAlpha;
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-        }
-
-        // Third Axis shaft
-        ctx.strokeStyle = theory.accentHex || '#E5B869';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(tx, ty);
-        ctx.stroke();
-
-        // Unit ticks along third axis
-        theory.unitScale.forEach((tickLabel, idx) => {
-          const frac = (idx + 1) / 4.4;
-          if (ruptureProgress >= frac) {
-            const px = cx + Math.cos(screenAngle) * (220 * frac);
-            const py = cy + Math.sin(screenAngle) * (220 * frac);
-            ctx.strokeStyle = theory.accentHex || '#E5B869';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.moveTo(px - 7, py);
-            ctx.lineTo(px + 7, py);
-            ctx.stroke();
-
-            ctx.font = '500 14px "JetBrains Mono", monospace';
-            ctx.textAlign = 'left';
-            ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
-            ctx.fillText(tickLabel, px + 14, py + 5);
-          }
-        });
-
-        // Third Option Apex Node + Title
-        if (ruptureProgress > 0.65) {
-          ctx.fillStyle = theory.accentHex || '#E5B869';
-          ctx.beginPath();
-          ctx.arc(tx, ty, 10 + 2 * Math.sin(tSec * 3), 0, Math.PI * 2);
-          ctx.fill();
-
-          const labelAlpha = tSec >= 7 ? Math.max(0.4, thirdLockProgress) : ruptureProgress;
-          ctx.globalAlpha = labelAlpha;
-          ctx.font = '700 42px "Cormorant Garamond", Georgia, serif';
-          ctx.textAlign = 'right';
-          ctx.fillStyle = theory.accentHex || '#E5B869';
-          ctx.fillText(theory.thirdOption, tx - 24, ty + 10);
-          ctx.globalAlpha = 1;
-        }
-      }
-
-      // Broadcast Top Telemetry Bar inside video
-      const activeScene =
-        theory.videoStoryboard.scenes.find((s) => s.phase === phase) ||
-        theory.videoStoryboard.scenes[0];
-
-      ctx.fillStyle = 'rgba(10, 15, 29, 0.8)';
-      ctx.fillRect(36, 28, W - 72, 48);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(36, 28, W - 72, 48);
-
-      ctx.font = '500 14px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillStyle = theory.accentHex || '#E5B869';
-      ctx.fillText(activeScene.telemetry.toUpperCase(), 56, 57);
-
-      ctx.textAlign = 'right';
-      ctx.fillStyle = '#94A3B8';
-      ctx.fillText(
-        `${theory.videoStoryboard.title}  ·  ${tSec.toFixed(1)}s / ${durationSec.toFixed(1)}s`,
-        W - 56,
-        57
-      );
-
-      // Broadcast Bottom Caption Scrim
-      const scrim = ctx.createLinearGradient(0, H - 150, 0, H);
-      scrim.addColorStop(0, 'rgba(5, 8, 17, 0)');
-      scrim.addColorStop(0.45, 'rgba(5, 8, 17, 0.85)');
-      scrim.addColorStop(1, 'rgba(5, 8, 17, 0.96)');
-      ctx.fillStyle = scrim;
-      ctx.fillRect(0, H - 150, W, 150);
-
-      ctx.textAlign = 'center';
-      ctx.font = '600 18px "Plus Jakarta Sans", sans-serif';
-      ctx.fillStyle = '#94A3B8';
-      ctx.fillText(activeScene.headline, cx, H - 96);
-
-      ctx.font = '500 22px "Plus Jakarta Sans", sans-serif';
-      ctx.fillStyle = '#F8FAFC';
-      const lines = wrapLines(ctx, activeScene.narration, W - 180);
-      lines.slice(0, 2).forEach((line, idx) => {
-        ctx.fillText(line, cx, H - 62 + idx * 28);
-      });
+      renderDocumentaryFrame(ctx, tSec, durationSec, theory);
     },
     [durationSec]
   );
@@ -453,13 +205,17 @@ export function ObservatoryStage({
     setIsGeneratingAiVideo(true);
     setAiVideoError(null);
     try {
-      const res = await fetch('/api/judo/video', {
+      const { ok, data } = await fetchJsonSafe<{
+        data?: string;
+        uri?: string;
+        mimeType?: string;
+        error?: string;
+      }>('/api/judo/video', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ theory: activeTheory }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      if (!ok) {
         throw new Error(data.error || 'Video generation failed.');
       }
       if (data.data) {
@@ -586,11 +342,18 @@ export function ObservatoryStage({
   if (!activeTheory) return null;
 
   const currentPhase = getTelemetryLabelForPhase(elapsedSec, durationSec);
+  const resolvedArchetype = inferVideoArchetype(
+    activeTheory.optionA,
+    activeTheory.optionB,
+    activeTheory.visualArchetype
+  );
+  const archetypeLabel = VIDEO_ARCHETYPE_META[resolvedArchetype].label;
 
   return (
     <section
       aria-label="Third Axis Video Briefing and Physics"
       data-testid="video-intro-stage"
+      data-archetype={resolvedArchetype}
       className="flex flex-col gap-6"
     >
       {/* 16:9 Observatory Documentary Player */}
@@ -598,7 +361,7 @@ export function ObservatoryStage({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 px-5 py-3.5">
           <div>
             <p className="font-mono text-xs text-[#E5B869]">
-              Phase 02 · Documentary Introduction
+              Phase 02 · Documentary Introduction · {archetypeLabel}
             </p>
             <h3 className="font-display text-2xl font-semibold text-slate-100">
               {activeTheory.optionA} · {activeTheory.optionB} ·{' '}
@@ -705,7 +468,17 @@ export function ObservatoryStage({
               <button
                 type="button"
                 aria-label={soundEnabled ? 'Mute celestial audio' : 'Enable celestial audio'}
-                onClick={() => setSoundEnabled((s) => !s)}
+                onClick={() => {
+                  spaceAudio.unlock();
+                  setSoundEnabled((s) => {
+                    const next = !s;
+                    spaceAudio.setMuted(!next);
+                    if (next) {
+                      spaceAudio.syncAmbience(isPlaying && !aiVideoUrl);
+                    }
+                    return next;
+                  });
+                }}
                 className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-[#10172A] text-slate-200 hover:border-sky-400/60 cursor-pointer"
               >
                 {soundEnabled ? <Volume2 className="h-4 w-4 text-[#E5B869]" /> : <VolumeX className="h-4 w-4" />}
@@ -724,9 +497,15 @@ export function ObservatoryStage({
                     key={chapter.id}
                     type="button"
                     onClick={() => {
+                      spaceAudio.unlock();
                       elapsedRef.current = chapter.time;
                       setElapsedSec(chapter.time);
                       setIsPlaying(true);
+                      if (soundEnabled) {
+                        if (chapter.id === 'binary') spaceAudio.playBinaryEngage();
+                        if (chapter.id === 'rupture') spaceAudio.playRuptureSweep();
+                        if (chapter.id === 'third_axis') spaceAudio.playThirdAxisLock();
+                      }
                     }}
                     className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       currentPhase === chapter.id
