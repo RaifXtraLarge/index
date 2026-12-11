@@ -1,0 +1,6 @@
+{
+  "name": "Third Axis Observatory — Judo",
+  "description": "A celestial observatory and orthogonal-dimension AI oracle named Judo that transforms any binary pair into a rigorous third axis with an introductory documentary video.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
